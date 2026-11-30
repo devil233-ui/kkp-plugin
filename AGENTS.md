@@ -21,6 +21,26 @@ Yunzai 的 `#` 前缀可省略，对外文案与文档一律不带 `#`，避免�
 - Windows 用户本机刷新走 `getToken/refresh.js` 统一入口（独立 Edge CDP 9223 + Network 层抓 pixiv:// 深链）；服务器直接用上面三条指令。
 - 报错文案见 apps/pixivAuth.js：token 失效提示已改指 p站ck刷新 指令。
 
+## 搜画师 指令（apps/PixivUserSearch.js）
+
+Yunzai 的 `#` 前缀可省略，对外文案与文档一律不带 `#`。
+
+| 指令 | 参数 | 作用 |
+|---|---|---|
+| `搜画师 <名字>` | 名字可带空格，命令与参数之间空格可选 | 按名字搜索 pixiv 画师，出合并转发出图 |
+| `搜画师 <名字> 第N页` | N 从 1 起 | 翻页，每页 10 位 |
+
+- 接口：`https://app-api.pixiv.net/v1/search/user`，鉴权复用 `pixivAuth.js` 的 `getAppApiHeaders()`（Bearer + App 头）。
+- **`offset` 支持 10 步长且精确生效**，但**单次固定返回最多 30 条**——`size` 参数被服务端忽略，别指望它限数；代码里取回后 `.slice(0, 10)`。
+- 返回结构：`user_previews[].user`（id/name/account/profile_image_urls.medium）+ `user_previews[].illusts[]`（**图片在 `image_urls` 对象里，不是 `url` 字段**——写成 `illust.url` 会拿到 undefined，`new URL(undefined)` 直接抛 Invalid URL，2026-12 踩过）。
+- 头像 host 是 `i.pximg.net`（user-profile 路径也在该域下），作品图同样是 `i.pximg.net`；反代按**主域整体替换** `pximg.net`（不能像 tag.js 那样只换 `i.pximg.net`）。
+- 出图：每位画师一个转发节点 = 头像 + 3 张代表作缩略图（`square_medium`），并在头部直接给出「来3张<ID>作品」提示，衔接 `PixivArtistWorksFetcher`。
+- 下载走**固定并发池**（`DOWNLOAD_CONCURRENCY=5`，`mapLimit`）：10 位画师共 40 张图，实测下载约 1 秒；串行会拖到 80 秒。伊涅芙 2GB 内存，不要放大并发。
+- 首次调用若进程内无 accessToken 缓存，会先向 `oauth.secure.pixiv.net` 取新 token（海外服务器约十几秒），之后 1 小时内走缓存。
+- 403 时报「token 可能失效了，发 p站ck 查一下」，与 `p站ck` 指令联动。
+
+
+
 ## Ugoira 本地渲染服务（ugoira_server.mjs + pm2 `ugoira-local`）
 
 - 2026-10-28 起 ugoira→GIF 渲染在**伊涅芙本地**跑（迷迷 3008 隧道服务已停用并 disable，`kkp-ugoira-tunnel.service` 保留仅作回滚备份；迷迷侧 flask 服务本身还在，只是出口对 pixiv 卡死）。
