@@ -27,17 +27,23 @@ Yunzai 的 `#` 前缀可省略，对外文案与文档一律不带 `#`。
 
 | 指令 | 参数 | 作用 |
 |---|---|---|
-| `搜画师 <名字>` | 名字可带空格，命令与参数之间空格可选 | 按名字搜索 pixiv 画师，出合并转发出图 |
-| `搜画师 <名字> 第N页` | N 从 1 起 | 翻页，每页 10 位 |
+| `搜画师 <名字>` | 命令与参数之间空格可选 | 按名字搜画师，列出整页名单（最多 30 位） |
+| `搜画师 <名字> 第N页` | N 可用阿拉伯数字或中文数字（`第1页`/`第一页`/`第十页`） | 翻页，每页 30 位 |
+| 直接回复序号（1–30） | 仅在名单 120 秒有效期内 | 出该画师的头像 + 9 张作品 |
+| `搜画师取消` | — | 放弃当前待选名单 |
 
-- 接口：`https://app-api.pixiv.net/v1/search/user`，鉴权复用 `pixivAuth.js` 的 `getAppApiHeaders()`（Bearer + App 头）。
-- **`offset` 支持 10 步长且精确生效**，但**单次固定返回最多 30 条**——`size` 参数被服务端忽略，别指望它限数；代码里取回后 `.slice(0, 10)`。
-- 返回结构：`user_previews[].user`（id/name/account/profile_image_urls.medium）+ `user_previews[].illusts[]`（**图片在 `image_urls` 对象里，不是 `url` 字段**——写成 `illust.url` 会拿到 undefined，`new URL(undefined)` 直接抛 Invalid URL，2026-12 踩过）。
-- 头像 host 是 `i.pximg.net`（user-profile 路径也在该域下），作品图同样是 `i.pximg.net`；反代按**主域整体替换** `pximg.net`（不能像 tag.js 那样只换 `i.pximg.net`）。
-- 出图：每位画师一个转发节点 = 头像 + 3 张代表作缩略图（`square_medium`），并在头部直接给出「来3张<ID>作品」提示，衔接 `PixivArtistWorksFetcher`。
-- 下载走**固定并发池**（`DOWNLOAD_CONCURRENCY=5`，`mapLimit`）：10 位画师共 40 张图，实测下载约 1 秒；串行会拖到 80 秒。伊涅芙 2GB 内存，不要放大并发。
-- 首次调用若进程内无 accessToken 缓存，会先向 `oauth.secure.pixiv.net` 取新 token（海外服务器约十几秒），之后 1 小时内走缓存。
+- **交互是「先列表、后选人」**：搜索只返回文字名单（`序号、名字（@account）　ID：xxx`），不刷图；用户回序号后才出那一位的图。只有搜索结果恰好 1 位时才跳过列表直接出图。
+- **每页就是接口的整页 30 条，不做截断**。`offset = (page-1)*30`，`size` 参数被服务端忽略。
+- **待选名单必须放模块级**（`const pendingPicks = new Map()`），因为 Yunzai 每条消息都会 `Object.assign(new i.class(e), { e })` 重新实例化插件类，实例字段活不过一条消息。key 用 `groupId:userId`（私聊 `private:userId`），TTL 120 秒。
+- 裸数字规则 `^\s*(\d{1,2})\s*$` 必须在**没有待选名单时 `return false`**，否则会抢走别的插件的数字指令（实测空会话下回 `3` 已正确落到 San-plugin 表情功能）。
+- 接口：`https://app-api.pixiv.net/v1/search/user`（搜人）与 `https://app-api.pixiv.net/v1/user/illusts?user_id=&type=illust&filter=for_ios`（取作品），鉴权复用 `pixivAuth.js` 的 `getAppApiHeaders()`。
+- 返回结构：`user_previews[].user`（id/name/account/profile_image_urls.medium）；作品图在 `illust.image_urls.medium|square_medium|small`，**不是 `illust.url`**——写成 `illust.url` 会拿到 undefined，`new URL(undefined)` 直接抛 Invalid URL（2026-12 踩过）。
+- 头像与作品图都在 `i.pximg.net` 主域下，反代必须按**主域整体替换** `pximg.net`（只换 `i.pximg.net` 换不掉 user-profile 子域）。
+- 反代池实测（2026-12）：`i.pixiv.re` 71ms / `i.pixiv.nl` 103ms / `i.pixiv.cat` 776ms 可用；`pixiv.manbomanbo.asia` **已 ENOTFOUND，已从 `config/api.js` 的 `proxyPool` 移除**，`apps/tag.js` 的兜底也改指 `i.pixiv.re`。
+- 下载走**固定并发池**（`DOWNLOAD_CONCURRENCY=5`，`mapLimit`）。伊涅芙 2GB 内存，不要放大并发。
+- 首次调用若进程内无 accessToken 缓存，会先向 `oauth.secure.pixiv.net` 取 token（海外服务器约十几秒），之后 1 小时内走缓存。
 - 403 时报「token 可能失效了，发 p站ck 查一下」，与 `p站ck` 指令联动。
+- 转发节点署名用 `e.sender?.card || e.sender?.nickname`，不要用 `e.user_id`（会显示成一串 QQ 号）。
 
 
 

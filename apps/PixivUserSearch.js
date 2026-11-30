@@ -5,19 +5,40 @@ import YAML from "yaml";
 import { getAppApiHeaders } from "./pixivAuth.js";
 
 const SEARCH_API = "https://app-api.pixiv.net/v1/search/user";
-const PAGE_SIZE = 10;          // 每页展示 10 位画师
-const API_BATCH = 30;          // search/user 单次固定返回最多 30 条，offset 支持 10 步长
-const PREVIEW_ILLUSTS = 3;     // 每位画师展示 3 张代表作
+const USER_ILLUSTS_API = "https://app-api.pixiv.net/v1/user/illusts";
+const PAGE_SIZE = 30;          // search/user 单页固定最多 30 条，offset 支持 10 步长
+const ARTIST_WORKS = 9;        // 选定画师后展示的作品数
 const IMG_DOWNLOAD_TIMEOUT = 10000;
-const DOWNLOAD_CONCURRENCY = 5; // 伊涅芙 2GB 低内存，并发压到 5，别放大
-// 实测（2026-12 伊涅芙）：i.pixiv.re 71ms / i.pixiv.nl 103ms / i.pixiv.cat 776ms 均可用；
-// pixiv.manbomanbo.asia 已 ENOTFOUND（tag.js 的旧池仍把它排第一），这里按实测速度排序，死域留作末位兜底
-const PROXY_DOMAINS = [
-    "i.pixiv.re",
-    "i.pixiv.nl",
-    "i.pixiv.cat",
-    "pixiv.manbomanbo.asia"
-];
+const DOWNLOAD_CONCURRENCY = 5;
+const PICK_TTL_MS = 120000;    // 列表发出后多久内可以回复序号
+
+// 实测（2026-12 伊涅芙）：i.pixiv.re 71ms / i.pixiv.nl 103ms / i.pixiv.cat 776ms；
+// pixiv.manbomanbo.asia 已 ENOTFOUND，不再使用
+const PROXY_DOMAINS = [ "i.pixiv.re", "i.pixiv.nl", "i.pixiv.cat" ];
+
+const CN_DIGITS = { 零: 0, 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+// 插件类每条消息都会重新实例化（loader 里 Object.assign(new i.class(e), { e })），
+// 所以待选名单必须放模块级，不能挂在实例上
+const pendingPicks = new Map();
+
+function parsePageNumber(raw) {
+    if (!raw) return 1;
+    const text = String(raw).trim();
+    if (/^\d+$/.test(text)) return parseInt(text, 10);
+    if (!text) return 1;
+    if (text === "十") return 10;
+    if (text.startsWith("十")) return 10 + (CN_DIGITS[ text[1] ] ?? 0);
+    if (text.includes("十")) {
+        const [ tens, ones ] = text.split("十");
+        return (CN_DIGITS[ tens ] ?? 1) * 10 + (CN_DIGITS[ ones ] ?? 0);
+    }
+    return CN_DIGITS[ text ] ?? 1;
+}
+
+function pickKey(e) {
+    return e.isGroup ? `${e.group_id}:${e.user_id}` : `private:${e.user_id}`;
+}
 
 export class PixivUserSearch extends plugin {
     constructor() {
@@ -27,15 +48,11 @@ export class PixivUserSearch extends plugin {
             event: "message",
             priority: 500,
             rule: [
-                { reg: "^#?搜画师\\s*(.+?)\\s*(?:第(\\d+)页)?$", fnc: "processUserSearch" }
+                { reg: "^#?搜画师\\s*取消\\s*$", fnc: "cancelPick" },
+                { reg: "^#?搜画师\\s*(.+?)\\s*(?:第\\s*(\\d+|[零一二两三四五六七八九十]{1,3})\\s*页)?$", fnc: "processUserSearch" },
+                { reg: "^\\s*(\\d{1,2})\\s*$", fnc: "processPickNumber" }
             ]
         });
-    }
-
-    getConfig() {
-        const path = "./plugins/kkp-plugin/config/config.yaml";
-        if (!fs.existsSync(path)) return { "recall": false, "time": 60000 };
-        return YAML.parse(fs.readFileSync(path, "utf8")) || {};
     }
 
     async fetchUserSearchResults(word, page) {
@@ -49,18 +66,27 @@ export class PixivUserSearch extends plugin {
                 offset: (page - 1) * PAGE_SIZE
             }
         });
-        return (response.data?.user_previews || []).slice(0, PAGE_SIZE);
+        return response.data?.user_previews || [];
     }
 
-    // pximg 系列域名统一按主域替换，头像走 user-profile 子域，作品图走 i.pximg.net
+    async fetchArtistWorks(userId) {
+        const headers = await getAppApiHeaders();
+        const response = await axios.get(USER_ILLUSTS_API, {
+            headers,
+            timeout: 10000,
+            params: {
+                user_id: userId,
+                type: "illust",
+                filter: "for_ios"
+            }
+        });
+        return response.data?.illusts || [];
+    }
+
+    // pximg 系列域名统一按主域替换：头像走 user-profile 子域，作品图走 i.pximg.net
     buildUrlCandidates(url) {
         if (!url) return [];
-        const candidates = [];
-        for (const domain of PROXY_DOMAINS) {
-            candidates.push(url.replace(/(?:[\w-]+\.)*pximg\.net/, domain));
-        }
-        candidates.push(url);
-        return candidates;
+        return [ ...PROXY_DOMAINS.map(domain => url.replace(/(?:[\w-]+\.)*pximg\.net/, domain)), url ];
     }
 
     async downloadFirstOk(urls) {
@@ -80,21 +106,7 @@ export class PixivUserSearch extends plugin {
         return null;
     }
 
-    buildUserNode(e, item, index, page) {
-        const { id, name, account, profile_image_urls } = item.user;
-        const lines = [
-            `${(page - 1) * PAGE_SIZE + index + 1}、${name}${account ? `（@${account}）` : ""}\n`,
-            `画师ID：${id}\n`,
-            `看作品发：来3张${id}作品\n`
-        ];
-        return {
-            userId: id,
-            header: lines,
-            avatarUrl: profile_image_urls?.medium
-        };
-    }
-
-    // 固定并发上限的任务池，避免 40 张图串行拖到 80 秒
+    // 固定并发上限的任务池
     async mapLimit(items, limit, worker) {
         const results = new Array(items.length);
         let cursor = 0;
@@ -102,19 +114,74 @@ export class PixivUserSearch extends plugin {
             while (true) {
                 const index = cursor++;
                 if (index >= items.length) return;
-                results[index] = await worker(items[index], index);
+                results[ index ] = await worker(items[ index ], index);
             }
         });
         await Promise.all(runners);
         return results;
     }
 
+    async sendArtistCard(e, preview, indexLabel) {
+        const user = preview.user || preview;
+        const { id, name, account, profile_image_urls } = user;
+
+        const works = await this.fetchArtistWorks(id);
+        const picked = works.slice(0, ARTIST_WORKS);
+
+        const tasks = [ { kind: "avatar", url: profile_image_urls?.medium } ];
+        for (const illust of picked) {
+            tasks.push({
+                kind: "illust",
+                illustId: illust.id,
+                url: illust.image_urls?.medium
+                    || illust.image_urls?.square_medium
+                    || illust.image_urls?.small
+            });
+        }
+
+        const buffers = await this.mapLimit(tasks, DOWNLOAD_CONCURRENCY, (task) =>
+            this.downloadFirstOk(this.buildUrlCandidates(task.url))
+        );
+
+        const segments = [
+            `${indexLabel}${name}${account ? `（@${account}）` : ""}\n`,
+            `画师ID：${id}\n`,
+            `主页：https://www.pixiv.net/users/${id}\n`
+        ];
+
+        tasks.forEach((task, i) => {
+            const buffer = buffers[ i ];
+            if (buffer) {
+                segments.push(segment.image(buffer));
+                if (task.kind === "avatar") segments.push("\n");
+            } else if (task.kind === "illust") {
+                segments.push(`[作品 ${task.illustId} 加载失败]`);
+            }
+        });
+
+        if (picked.length === 0) {
+            segments.push("\n这位画师没有可展示的作品。");
+        }
+
+        const node = {
+            user_id: e.user_id,
+            nickname: e.sender?.card || e.sender?.nickname || String(e.user_id),
+            message: segments
+        };
+        const forwardMsg = await (e.isGroup
+            ? e.group.makeForwardMsg([ node ])
+            : e.friend.makeForwardMsg([ node ]));
+        await e.reply(forwardMsg);
+    }
+
     async processUserSearch(e) {
-        const match = e.msg.match(/^#?搜画师\s*(.+?)\s*(?:第(\d+)页)?$/);
+        this.clearExpired();
+
+        const match = e.msg.match(/^#?搜画师\s*(.+?)\s*(?:第\s*(\d+|[零一二两三四五六七八九十]{1,3})\s*页)?$/);
         if (!match) return;
 
         const word = match[1].trim();
-        const page = Math.max(1, parseInt(match[2] || "1", 10));
+        const page = Math.max(1, parsePageNumber(match[2]));
 
         try {
             let previews;
@@ -128,68 +195,77 @@ export class PixivUserSearch extends plugin {
                 return;
             }
 
-            if (!previews || previews.length === 0) {
+            if (!previews.length) {
                 await e.reply(page > 1 ? `「${word}」没有第${page}页了。` : `没找到叫「${word}」的画师。`);
                 return;
             }
 
-            await e.reply(`找到 ${previews.length} 位画师，正在取图（约 15 秒）...`);
+            // 只有一位时不用选，直接出图
+            if (previews.length === 1) {
+                await e.reply("找到 1 位画师，正在取图...");
+                await this.sendArtistCard(e, previews[0], "");
+                return;
+            }
 
-            // 先把所有待下载的图摊平，再按并发池一次抓完，最后拼装
-            const tasks = [];
-            previews.forEach((item, userIndex) => {
-                tasks.push({
-                    userIndex,
-                    kind: "avatar",
-                    url: item.user.profile_image_urls?.medium
-                });
-                for (const illust of (item.illusts || []).slice(0, PREVIEW_ILLUSTS)) {
-                    tasks.push({
-                        userIndex,
-                        kind: "illust",
-                        illustId: illust.id,
-                        url: illust.image_urls?.square_medium
-                            || illust.image_urls?.medium
-                            || illust.image_urls?.small
-                    });
-                }
+            const lines = [ `「${word}」第${page}页：共 ${previews.length} 位画师\n` ];
+            previews.forEach((item, index) => {
+                const { id, name, account } = item.user;
+                lines.push(`${index + 1}、${name}${account ? `（@${account}）` : ""}　ID：${id}\n`);
+            });
+            lines.push(`\n回复序号查看对方作品（${PICK_TTL_MS / 1000} 秒内有效），发「搜画师取消」可放弃。`);
+
+            pendingPicks.set(pickKey(e), {
+                previews,
+                word,
+                page,
+                expireAt: Date.now() + PICK_TTL_MS
             });
 
-            const buffers = await this.mapLimit(tasks, DOWNLOAD_CONCURRENCY, (task) =>
-                this.downloadFirstOk(this.buildUrlCandidates(task.url))
-            );
-
-            const byUser = new Map();
-            tasks.forEach((task, index) => {
-                if (!byUser.has(task.userIndex)) byUser.set(task.userIndex, []);
-                byUser.get(task.userIndex).push({ task, buffer: buffers[index] });
-            });
-
-            const forwardNodes = previews.map((item, index) => {
-                const { header } = this.buildUserNode(e, item, index, page);
-                const segments = [ ...header ];
-                for (const { task, buffer } of (byUser.get(index) || [])) {
-                    if (buffer) {
-                        segments.push(segment.image(buffer));
-                        if (task.kind === "avatar") segments.push("\n");
-                    } else if (task.kind === "illust") {
-                        segments.push(`[代表作 ${task.illustId} 加载失败]`);
-                    }
-                }
-                return {
-                    user_id: e.user_id,
-                    nickname: e.user_id.toString(),
-                    message: segments
-                };
-            });
-
-            const forwardMsg = await (e.isGroup
-                ? e.group.makeForwardMsg(forwardNodes)
-                : e.friend.makeForwardMsg(forwardNodes));
-            await e.reply(forwardMsg);
+            await e.reply(lines.join(""));
         } catch (error) {
             logger.error(`[kkp-plugin] 搜画师失败：${error.message}`);
             await e.reply(`发生错误：${error.message}`);
+        }
+    }
+
+    async processPickNumber(e) {
+        const key = pickKey(e);
+        const entry = pendingPicks.get(key);
+        if (!entry) return false;
+        if (Date.now() > entry.expireAt) {
+            pendingPicks.delete(key);
+            return false;
+        }
+
+        const index = parseInt(e.msg.trim(), 10);
+        if (!Number.isInteger(index) || index < 1 || index > entry.previews.length) {
+            await e.reply(`序号要在 1 到 ${entry.previews.length} 之间。`);
+            return true;
+        }
+
+        pendingPicks.delete(key);
+
+        try {
+            await e.reply("正在取图...");
+            await this.sendArtistCard(e, entry.previews[ index - 1 ], `${index}、`);
+            return true;
+        } catch (error) {
+            logger.error(`[kkp-plugin] 取画师作品失败：${error.message}`);
+            await e.reply(`发生错误：${error.message}`);
+            return true;
+        }
+    }
+
+    async cancelPick(e) {
+        const removed = pendingPicks.delete(pickKey(e));
+        await e.reply(removed ? "已取消本次选择。" : "当前没有待选的画师列表。");
+        return true;
+    }
+
+    clearExpired() {
+        const now = Date.now();
+        for (const [ key, value ] of pendingPicks) {
+            if (now > value.expireAt) pendingPicks.delete(key);
         }
     }
 }

@@ -97,7 +97,7 @@ export class SetuImageFetcher extends plugin {
             // 核心机制：双保险下载
             for (let rawUrl of imageUrls) {
                 const proxyUrl = rawUrl.replace("i.pximg.net", myProxyDomain);
-                const backupUrl = rawUrl.replace("i.pximg.net", "pixiv.manbomanbo.asia");
+                const backupUrl = rawUrl.replace("i.pximg.net", "i.pixiv.re");
                 fallbackUrls.push(backupUrl);
 
                 try {
