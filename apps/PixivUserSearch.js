@@ -40,12 +40,6 @@ function pickKey(e) {
     return e.isGroup ? `${e.group_id}:${e.user_id}` : `private:${e.user_id}`;
 }
 
-// pixiv 会给没设过自定义 ID 的账号自动分配 user_xxxxxxx 这种占位账号名，没有信息量，不展示
-function formatHandle(account) {
-    if (!account || /^user_/i.test(account)) return "";
-    return `（@${account}）`;
-}
-
 export class PixivUserSearch extends plugin {
     constructor() {
         super({
@@ -129,7 +123,7 @@ export class PixivUserSearch extends plugin {
 
     async sendArtistCard(e, preview, indexLabel) {
         const user = preview.user || preview;
-        const { id, name, account, profile_image_urls } = user;
+        const { id, name, profile_image_urls } = user;
 
         const works = await this.fetchArtistWorks(id);
         const picked = works.slice(0, ARTIST_WORKS);
@@ -150,7 +144,7 @@ export class PixivUserSearch extends plugin {
         );
 
         const segments = [
-            `${indexLabel}${name}${formatHandle(account)}\n`,
+            `${indexLabel}${name}\n`,
             `画师ID：${id}\n`,
             `主页：https://www.pixiv.net/users/${id}\n`
         ];
@@ -215,8 +209,8 @@ export class PixivUserSearch extends plugin {
 
             const lines = [ `「${word}」第${page}页：共 ${previews.length} 位画师\n` ];
             previews.forEach((item, index) => {
-                const { id, name, account } = item.user;
-                lines.push(`${index + 1}、${name}${formatHandle(account)}　ID：${id}\n`);
+                const { id, name } = item.user;
+                lines.push(`${index + 1}、${name}　ID：${id}\n`);
             });
             lines.push(`\n回复序号查看对方作品（${PICK_TTL_MS / 1000} 秒内有效），发「搜画师取消」可放弃。`);
 
