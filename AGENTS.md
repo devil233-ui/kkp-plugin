@@ -44,6 +44,7 @@ Yunzai 的 `#` 前缀可省略，对外文案与文档一律不带 `#`。
 - 首次调用若进程内无 accessToken 缓存，会先向 `oauth.secure.pixiv.net` 取 token（海外服务器约十几秒），之后 1 小时内走缓存。
 - 403 时报「token 可能失效了，发 p站ck 查一下」，与 `p站ck` 指令联动。
 - 转发节点署名用 `e.sender?.card || e.sender?.nickname`，不要用 `e.user_id`（会显示成一串 QQ 号）。
+- `account` 是 pixiv 的**用户账号名**（`pixiv.net/users/xxx` 页面上 `@` 那个 ID），不是显示名。没设过自定义 ID 的账号会被 pixiv 自动分配 `user_xxxxxxx` 这类占位值，**用 `formatHandle()` 过滤掉不展示**；只有真实 handle（如 `yoneyamai`、`lamlamlamlamlam`）才加括号。
 
 
 
